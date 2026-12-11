@@ -93,7 +93,7 @@ class ControllerExtensionPaymentBtIpay extends Controller
 	 */
 	public function paymentCapture()
 	{
-		$error = $this->validateFormWithAmount();
+		$error = $this->permissionError() ?? $this->validateFormWithAmount();
 		if (is_array($error)) {
 			return $this->json($error);
 		}
@@ -117,7 +117,7 @@ class ControllerExtensionPaymentBtIpay extends Controller
 	 */
 	public function paymentRefund()
 	{
-		$error = $this->validateFormWithAmount("invalid_refund_amount");
+		$error = $this->permissionError() ?? $this->validateFormWithAmount("invalid_refund_amount");
 		if (is_array($error)) {
 			return $this->json($error);
 		}
@@ -140,6 +140,10 @@ class ControllerExtensionPaymentBtIpay extends Controller
 	 */
 	public function paymentCancel()
 	{
+		$error = $this->permissionError();
+		if (is_array($error)) {
+			return $this->json($error);
+		}
 
 		if (!$this->isOrderNumberValid()) {
 			return $this->json(["error" => true, "message" => $this->language->get('invalid_order_id')]);
@@ -174,6 +178,16 @@ class ControllerExtensionPaymentBtIpay extends Controller
 
 		if (!$this->isAmountValid()) {
 			return ['error' => true, 'message' => $this->language->get($amountMessage)];
+		}
+
+		return null;
+	}
+
+	private function permissionError(): ?array
+	{
+		$this->load->language('extension/payment/bt_ipay');
+		if (!$this->user->hasPermission('modify', 'extension/payment/bt_ipay')) {
+			return ["error" => true, "message" => $this->language->get('error_action_permission')];
 		}
 
 		return null;
