@@ -265,7 +265,10 @@ class ControllerExtensionPaymentBtIpay extends Controller
 
         $model =  $this->getModel();
 
-        $card = $model->getCardById(intval($this->request->post['cardId']));
+        $card = $model->getCardById(
+            intval($this->request->post['cardId']),
+            intval($this->customer->getId())
+        );
 
         if (isset($card['ipay_id']))
         {
