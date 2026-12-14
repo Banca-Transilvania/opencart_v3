@@ -131,9 +131,9 @@ class ModelExtensionPaymentBtIpay extends Model
 		return [];
 	}
 
-	public function getCardById(int $cardId): array
+	public function getCardById(int $cardId, int $customerId): array
 	{
-		$qry = $this->db->query("SELECT `ipay_id` FROM `" . DB_PREFIX . "bt_ipay_cards` WHERE `id` = '" .  $this->db->escape($cardId) . "' AND `status` = 'enabled'");
+		$qry = $this->db->query("SELECT `ipay_id` FROM `" . DB_PREFIX . "bt_ipay_cards` WHERE `id` = '" .  $this->db->escape($cardId) . "' AND `customer_id` = '" . $customerId . "' AND `status` = 'enabled'");
 
 		if ($qry->num_rows > 0) {
 			return $qry->row;

@@ -31,6 +31,7 @@ $_['config_pay_title'] = "Pay with BT iPay";
 $_['store'] = "Store:";
 $_['default_store'] = "Default store";
 $_['error_permission'] = "Cannot save config, permission denied";
+$_['error_action_permission'] = "Permission denied, you cannot capture, cancel or refund payments";
 $_['unknown_store'] = "Cannot save config, unknown store";
 
 $_['custom_settings'] = "Custom settings";
