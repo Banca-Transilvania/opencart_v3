@@ -55,29 +55,30 @@ class ModelExtensionPaymentBtIpay extends Model
 	}
 
 	
+	/**
+	 * Save a card, or refresh the stored one when its ipay_id is already known.
+	 */
 	public function createCard(array $cardData)
 	{
-		unset($cardData["approvalCode"]);
-		$this->deleteCardByPan($cardData['pan']);
-		$cardData['status'] = self::CARD_STATUS_ENABLED;
+		if (!isset($cardData['customer_id'], $cardData['ipay_id'], $cardData['expiration'], $cardData['cardholderName'], $cardData['pan'])) {
+			throw new InvalidArgumentException('Incomplete card details');
+		}
 
-		$keys = implode(
-			",",
-			array_map(
-				function ($key) {
-					return "`" . $key . "`";
-				},
-				array_keys($cardData)
-			)
-		);
+		$customerId = (int) $cardData['customer_id'];
+		$ipayId = $this->db->escape($cardData['ipay_id']);
+		$expiration = $this->db->escape($cardData['expiration']);
+		$name = $this->db->escape($cardData['cardholderName']);
+		$pan = $this->db->escape($cardData['pan']);
 
-		$dataString = implode(
-			",",
-			array_map(function ($field) {
-				return "'" . $this->db->escape($field) . "'";
-			}, $cardData)
+		$this->db->query(
+			"INSERT INTO `" . DB_PREFIX . "bt_ipay_cards`
+				(`customer_id`, `ipay_id`, `expiration`, `cardholderName`, `pan`, `status`, `created_at`)
+			 VALUES (" . $customerId . ", '" . $ipayId . "', '" . $expiration . "', '" . $name . "', '" . $pan . "', '" . self::CARD_STATUS_ENABLED . "', NOW())
+			 ON DUPLICATE KEY UPDATE
+				`expiration` = IF(`customer_id` = " . $customerId . ", '" . $expiration . "', `expiration`),
+				`cardholderName` = IF(`customer_id` = " . $customerId . ", '" . $name . "', `cardholderName`),
+				`pan` = IF(`customer_id` = " . $customerId . ", '" . $pan . "', `pan`)"
 		);
-		$this->db->query("INSERT INTO `" . DB_PREFIX . "bt_ipay_cards` ( " . $keys . ", `created_at`) VALUES (" . $dataString . ", NOW())");
 	}
 
 	public function deleteCardById(int $id, int $customerId): bool
@@ -91,11 +92,6 @@ class ModelExtensionPaymentBtIpay extends Model
 
 		return $qry->num_rows > 0;
 		
-	}
-
-	private function deleteCardByPan(string $pan)
-	{
-		$this->db->query("DELETE FROM `" . DB_PREFIX . "bt_ipay_cards` WHERE `pan` = '" . $this->db->escape(trim($pan)) . "'");
 	}
 
 	public function getPartialRefundStatus(): int
@@ -205,17 +201,10 @@ class ModelExtensionPaymentBtIpay extends Model
 		return null;
 	}
 
-	public function getOrderId(string $ipayId): ?int
-	{
-		$qry = $this->db->query("SELECT `order_id` FROM `" . DB_PREFIX . "bt_ipay_payments` WHERE `ipay_id` = '" . $this->db->escape($ipayId) . "' AND `status` = 'CREATED' LIMIT 1");
-
-		if ($qry->num_rows && isset($qry->row["order_id"]) && is_scalar($qry->row["order_id"])) {
-			return (int) $qry->row["order_id"];
-		}
-		return null;
-	}
-
-	public function addRefunds(int $orderId, array $refunds, string $ipayId)
+	/**
+	 * Replace the stored refunds of the given payment ids.
+	 */
+	public function addRefunds(int $orderId, array $refunds, array $ipayIds)
     {
 
         $newRefunds = [];
@@ -248,7 +237,7 @@ class ModelExtensionPaymentBtIpay extends Model
             return;
         }
 
-        $this->db->query("DELETE FROM `" . DB_PREFIX . "bt_ipay_refunds` WHERE `ipay_id` = '" . $ipayId . "'");
+        $this->db->query("DELETE FROM `" . DB_PREFIX . "bt_ipay_refunds` WHERE `ipay_id` IN (" . $this->formatValuesForInsert($ipayIds) . ")");
 		
         $dataString = implode("," , $newRefunds);
 		$this->db->query("INSERT INTO `" . DB_PREFIX . "bt_ipay_refunds` ( " . $keys . ") VALUES ".$dataString);
@@ -287,6 +276,30 @@ class ModelExtensionPaymentBtIpay extends Model
 	{
         $this->load->model('checkout/order');
 		return $this->model_checkout_order->getOrder($orderId);
+	}
+
+	/**
+	 * Take the per-order lock that serializes status changes.
+	 *
+	 * @return bool False when the lock was not obtained in time
+	 */
+	public function lockOrder(int $orderId): bool
+	{
+		$qry = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($this->getOrderLockName($orderId)) . "', 10) AS `locked`");
+		return (int) $qry->row['locked'] === 1;
+	}
+
+	public function unlockOrder(int $orderId): void
+	{
+		$this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->getOrderLockName($orderId)) . "')");
+	}
+
+	/**
+	 * MySQL locks are server-wide and limited to 64 characters, so hash the shop's database and prefix.
+	 */
+	private function getOrderLockName(int $orderId): string
+	{
+		return 'bt_ipay_' . md5(DB_DATABASE . '|' . DB_PREFIX . '|' . $orderId);
 	}
 
 	public function addOrderHistory($order_id, $order_status_id, $comment = '')

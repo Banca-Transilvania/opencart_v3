@@ -69,13 +69,9 @@ class Service
 		} else {
 			$this->result->setIsLoyFullyRefunded(true);
 		}
-		if ($this->result->hasPayment()) {
-			$details = $this->getPaymentDetails($ipayId);
-			$this->result->setIsPaymentFullyRefunded(abs($details->getTotalAvailable()) < 0.01);
-			$this->result->addRefunds($details->getRefunds($ipayId));
-		} else {
-			$this->result->setIsPaymentFullyRefunded(true);
-		}
+		$details = $this->getPaymentDetails($ipayId);
+		$this->result->setIsPaymentFullyRefunded(abs($details->getTotalAvailable()) < 0.01);
+		$this->result->addRefunds($details->getRefunds($ipayId));
 	}
 
 

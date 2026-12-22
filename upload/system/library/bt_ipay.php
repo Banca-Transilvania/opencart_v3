@@ -9,6 +9,7 @@ use BtIpay\Opencart\Payment\Payload;
 use BtIpay\Opencart\Payment\CofPayload;
 use BtIpay\Opencart\Order\StatusService;
 use BtIpay\Opencart\Payment\ReturnHandler;
+use BtIpay\Opencart\Payment\PaymentErrorException;
 use BtIpay\Opencart\Cancel\Result as CancelResult;
 use BtIpay\Opencart\Refund\Result as RefundResult;
 use BtIpay\Opencart\Cancel\Handler as CancelHandler;
@@ -92,26 +93,23 @@ class Bt_Ipay
         $paymentModel,
         string $ipayId,
         string $language
-    ) {
-        $orderId = $paymentModel->getOrderId($ipayId);
-
-        if ($orderId === null) {
-            throw new \Exception("Could not find payment");
-        }
+    ): int {
         try {
-            $languageService = new Language($language);
+            $payment = $paymentModel->getPaymentByiPayId($ipayId);
+            if ($payment === null || $payment['ipay_id'] !== $ipayId) {
+                throw new \RuntimeException('Could not find payment');
+            }
+
             $config = new Config($paymentModel, $language);
-
-            $statusService = new StatusService($paymentModel, $config, $languageService, $orderId);
-            $client = new Client($config);
-            return (new ReturnHandler($paymentModel, $statusService, $ipayId))
-                ->handle(
-                    $client->getPayment($ipayId)
-                );
-
+            $statusService = new StatusService($paymentModel, $config, new Language($language), (int) $payment['order_id']);
+            $handler = new ReturnHandler($paymentModel, $statusService, $ipayId, $this->logger);
+            $handler->handle(new Client($config));
+            return (int) $payment['order_id'];
+        } catch (PaymentErrorException $th) {
+            throw $th;
         } catch (\Throwable $th) {
             $this->logger->write((string) $th);
-            throw $th;
+            throw new \RuntimeException('Could not process payment return');
         }
     }
 
@@ -130,14 +128,17 @@ class Bt_Ipay
             $client = new Client($config);
             $captureResult = new CaptureResult();
 
-            $paymentData = $paymentModel->getPaymentByOrderId($orderId);
+            // Lock first: a lock timeout must stop the action before it reaches the bank.
+            return $statusService->withOrderLock(function () use ($paymentModel, $languageService, $statusService, $client, $captureResult, $orderId, $amount) {
+                $paymentData = $paymentModel->getPaymentByOrderId($orderId);
 
-            if ($paymentData === null) {
-                return ["error" => true, "message" => $languageService->get('missing_payment_data')];
-            }
+                if ($paymentData === null) {
+                    return ["error" => true, "message" => $languageService->get('missing_payment_data')];
+                }
 
-            (new CaptureService($captureResult, $this->logger, $client))->capture((string)$paymentData['ipay_id'], $amount);
-            return (new CaptureHandler($paymentModel, $statusService, $orderId, (string)$paymentData['ipay_id']))->handle($captureResult);
+                (new CaptureService($captureResult, $this->logger, $client))->capture((string)$paymentData['ipay_id'], $amount);
+                return (new CaptureHandler($paymentModel, $statusService, $orderId, (string)$paymentData['ipay_id']))->handle($captureResult);
+            });
 
         } catch (\Throwable $th) {
             $this->logger->write((string) $th);
@@ -160,14 +161,17 @@ class Bt_Ipay
             $client = new Client($config);
             $cancelResult = new CancelResult();
 
-            $paymentData = $paymentModel->getPaymentByOrderId($orderId);
+            // Lock first: a lock timeout must stop the action before it reaches the bank.
+            return $statusService->withOrderLock(function () use ($paymentModel, $languageService, $statusService, $client, $cancelResult, $orderId) {
+                $paymentData = $paymentModel->getPaymentByOrderId($orderId);
 
-            if ($paymentData === null) {
-                return ["error" => true, "message" => $languageService->get('missing_payment_data')];
-            }
+                if ($paymentData === null) {
+                    return ["error" => true, "message" => $languageService->get('missing_payment_data')];
+                }
 
-            (new CancelService($cancelResult, $this->logger, $client))->cancel((string)$paymentData['ipay_id']);
-            return (new CancelHandler($paymentModel, $statusService, $orderId, (string)$paymentData['ipay_id']))->handle($cancelResult);
+                (new CancelService($cancelResult, $this->logger, $client))->cancel((string)$paymentData['ipay_id']);
+                return (new CancelHandler($paymentModel, $statusService, $orderId, (string)$paymentData['ipay_id']))->handle($cancelResult);
+            });
 
         } catch (\Throwable $th) {
             $this->logger->write((string) $th);
@@ -191,20 +195,23 @@ class Bt_Ipay
             $client = new Client($config);
             $refundResult = new RefundResult();
 
-            $paymentData = $paymentModel->getPaymentByOrderId($orderId);
+            // Lock first: a lock timeout must stop the action before it reaches the bank.
+            return $statusService->withOrderLock(function () use ($paymentModel, $languageService, $statusService, $client, $refundResult, $orderId, $amount) {
+                $paymentData = $paymentModel->getPaymentByOrderId($orderId);
 
-            if ($paymentData === null) {
-                return ["error" => true, "message" => $languageService->get('missing_payment_data')];
-            }
+                if ($paymentData === null) {
+                    return ["error" => true, "message" => $languageService->get('missing_payment_data')];
+                }
 
-            $ipayId = (string)$paymentData['ipay_id'];
+                $ipayId = (string)$paymentData['ipay_id'];
 
-            $refundService = new RefundService($refundResult, $this->logger, $client);
+                $refundService = new RefundService($refundResult, $this->logger, $client);
 
-            $refundService->refund($ipayId, $amount);
-            $refundService->getRefundState($ipayId, $paymentData['loy_id']);
+                $refundService->refund($ipayId, $amount);
+                $refundService->getRefundState($ipayId, $paymentData['loy_id']);
 
-            return (new RefundHandler($paymentModel, $statusService, $orderId, $ipayId))->handle($refundResult);
+                return (new RefundHandler($paymentModel, $statusService, $orderId, $ipayId))->handle($refundResult);
+            });
 
         } catch (\Throwable $th) {
             $this->logger->write((string) $th);

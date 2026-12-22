@@ -53,78 +53,65 @@ class Handler
 		$payment = $this->getPaymentByiPayId();
 
 		if ($payment === null) {
-			throw new \Exception('Cannot not find payment data in the database');
+			throw new \Exception('Could not find payment data in the database');
 		}
 
-		$orderId = isset($payment['order_id']) ? (int) $payment['order_id'] : null;
-		$isLoy = isset($payment['loy_id']) && $payment['loy_id'] === $this->getIpayId();
-
-		// Rows are keyed by the main (card) ipay_id even for loyalty callbacks;
-		// write via the row's own id so the loyalty leg still matches a row.
-		$rowIpayId = (isset($payment['ipay_id']) && is_string($payment['ipay_id']))
-			? $payment['ipay_id']
-			: $ipayId;
-
-		if ($orderId === null) {
-			throw new \Exception('Cannot not determine order id');
+		if (!isset($payment['order_id'])) {
+			throw new \Exception('Cannot determine order id');
 		}
 
-		if ($paymentStatus === StatusService::STATUS_REFUNDED) {
-			$isFullRefunded = $this->addRefund($payment);
-			if (!$isFullRefunded) {
+		$isLoy = ($payment['loy_id'] ?? '') === $ipayId;
+		$amounts = [];
+		if (StatusService::isAccepted($paymentStatus) && !$this->hasFailed()) {
+			try {
+				$amounts = $this->getAmounts($ipayId, $paymentStatus, $isLoy);
+			} catch (\Throwable $e) {
+				$this->logEnrichmentFailure($ipayId, $e);
+			}
+		}
+
+		$statusService = $this->getStatusService((int) $payment['order_id']);
+		$statusService->withOrderLock(function () use ($statusService, $paymentStatus, $isLoy, $amounts) {
+			$payment = $this->getPaymentByiPayId();
+			if ($payment === null) {
+				throw new \RuntimeException('Could not find payment');
+			}
+
+			$current = $isLoy ? $payment['loy_status'] : $payment['status'];
+			if ($paymentStatus === StatusService::STATUS_APPROVED && $current === StatusService::STATUS_DEPOSITED) {
+				return;
+			}
+
+			if (StatusService::isAccepted($paymentStatus) && $this->hasFailed()) {
+				$paymentStatus = StatusService::STATUS_DECLINED;
+			}
+			if ($paymentStatus === StatusService::STATUS_REFUNDED && !$this->addRefund($payment)) {
 				$paymentStatus = StatusService::STATUS_PARTIALLY_REFUNDED;
 			}
-		}
 
-		// Ignore a late/duplicate APPROVED once the leg is already DEPOSITED —
-		// replaying it would revert the status and overwrite the captured amount.
-		$currentLegStatus = $isLoy
-			? (string) ($payment['loy_status'] ?? '')
-			: (string) ($payment['status'] ?? '');
-		if (
-			$paymentStatus === StatusService::STATUS_APPROVED &&
-			$currentLegStatus === StatusService::STATUS_DEPOSITED
-		) {
-			return;
-		}
-
-		// Amount enrichment is best-effort; the status change below must still be
-		// recorded even if the re-fetch fails, or BT keeps retrying the callback.
-		try {
-			if ($paymentStatus === StatusService::STATUS_DEPOSITED && !$this->hasFailed()) {
-				$this->capture($ipayId, $rowIpayId, $isLoy);
+			$rowId = $payment['ipay_id'];
+			if ($isLoy) {
+				if (isset($amounts['amount'])) {
+					$this->paymentModel->updateLoyStatusAndAmount($rowId, $paymentStatus, $amounts['amount']);
+				} else {
+					$this->paymentModel->updateLoyStatus($rowId, $paymentStatus);
+				}
+				$this->addLoyStatus($paymentStatus, $statusService);
+			} else {
+				$this->paymentModel->updatePayment($rowId, ['status' => $paymentStatus] + $amounts);
 			}
 
-			if ($paymentStatus === StatusService::STATUS_APPROVED && !$this->hasFailed()) {
-				$this->authorize($ipayId, $rowIpayId, $isLoy);
-			}
-		} catch (\Throwable $e) {
-			$this->logEnrichmentFailure($ipayId, $e);
-		}
-
-		$this->updatePaymentStatus($rowIpayId, $paymentStatus, $isLoy);
-
-		$statusService = $this->getStatusService($orderId);
-
-		// Keep the per-leg note for loyalty callbacks.
-		if ($isLoy) {
-			$this->addLoyStatus($paymentStatus, $statusService);
-		}
-
-		// Drive order status from both legs combined (a single leg resolves to itself).
-		$this->updateOrderStatus($this->getCombinedOrderStatus(), $statusService);
+			$combinedStatus = $this->getCombinedOrderStatus($this->getPaymentByiPayId());
+			$statusService->update(
+				$combinedStatus,
+				new Message('updated_status_via_callback', [$combinedStatus]),
+				$this->getCombinedOrderStatus($payment)
+			);
+		});
 	}
 
-	/**
-	 * Combine the (post-update) statuses of the card and loyalty legs into a
-	 * single order status. Re-reads the row so every status transformation that
-	 * was just persisted (capture, decline, partial refund) is reflected.
-	 *
-	 * @return string
-	 */
-	private function getCombinedOrderStatus(): string
+	private function getCombinedOrderStatus(array $payment): string
 	{
-		$payment = $this->getPaymentByiPayId();
 		$mainStatus = isset($payment['status']) && strlen($payment['status']) ? $payment['status'] : null;
 		$loyStatus = isset($payment['loy_status']) && strlen($payment['loy_status']) ? $payment['loy_status'] : null;
 
@@ -159,85 +146,25 @@ class Handler
 		);
 	}
 
-	private function updateOrderStatus(string $paymentStatus, StatusService $statusService)
+	/** Fetch bank details before taking the order lock. */
+	private function getAmounts(string $ipayId, string $status, bool $isLoy): array
 	{
-		$statusService->update(
-			$paymentStatus,
-			new Message('updated_status_via_callback', [$paymentStatus])
-		);
-	}
-
-
-	private function capture(string $ipayId, string $rowIpayId, bool $isLoy)
-	{
-		$paymentDetails = $this->client->getPayment($ipayId);
-		$totalCaptured = $paymentDetails->getTotalAvailable();
-		if ($totalCaptured <= 0) {
-			return;
+		$details = $this->client->getPayment($ipayId);
+		$amount = $status === StatusService::STATUS_DEPOSITED
+			? $details->getTotalAvailable()
+			: $details->getAmount();
+		if ($amount <= 0) {
+			return [];
 		}
 
-		if ($isLoy) {
-			$this->paymentModel->updateLoyStatusAndAmount(
-				$rowIpayId,
-				StatusService::STATUS_DEPOSITED,
-				$totalCaptured
-			);
-			return;
-		}
-
-		$this->persistMainLeg($rowIpayId, $paymentDetails, StatusService::STATUS_DEPOSITED, $totalCaptured);
-	}
-
-	/**
-	 * Record the authorized amount on APPROVED. If the customer closes the
-	 * browser before finishPayment runs, this callback is the only chance to
-	 * store the amount so the merchant can capture it, so re-fetch and persist.
-	 *
-	 * @return void
-	 */
-	private function authorize(string $ipayId, string $rowIpayId, bool $isLoy)
-	{
-		$paymentDetails = $this->client->getPayment($ipayId);
-		$authorized = $paymentDetails->getAmount();
-		if ($authorized <= 0) {
-			return;
-		}
-
-		if ($isLoy) {
-			$this->paymentModel->updateLoyStatusAndAmount(
-				$rowIpayId,
-				StatusService::STATUS_APPROVED,
-				$authorized
-			);
-			return;
-		}
-
-		$this->persistMainLeg($rowIpayId, $paymentDetails, StatusService::STATUS_APPROVED, $authorized);
-	}
-
-	/**
-	 * Persist the card (main) leg. On a split payment, also record the loyalty
-	 * leg's id/amount so the row stays matchable by loy_id; its status is fetched
-	 * from the loyalty payment itself rather than copied from the card leg.
-	 *
-	 * @param \BtIpay\Opencart\Sdk\DetailResponse $paymentDetails
-	 * @return void
-	 */
-	private function persistMainLeg(string $rowIpayId, $paymentDetails, string $status, float $amount)
-	{
-		$data = [
-			'status' => $status,
-			'amount' => $amount,
-		];
-
-		$loyId = $paymentDetails->getLoyId();
-		if ($loyId !== null && $loyId !== '') {
-			$data['loy_id']     = $loyId;
-			$data['loy_amount'] = $paymentDetails->getLoyAmount();
+		$data = ['amount' => $amount];
+		$loyId = $details->getLoyId();
+		if (!$isLoy && $loyId !== null && $loyId !== '') {
+			$data['loy_id'] = $loyId;
+			$data['loy_amount'] = $details->getLoyAmount();
 			$data['loy_status'] = $this->client->getPayment($loyId)->getStatus();
 		}
-
-		$this->paymentModel->updatePayment($rowIpayId, $data);
+		return $data;
 	}
 
 	/**
@@ -253,70 +180,28 @@ class Handler
 	}
 
 	/**
-	 * Refund any missing amount, returns true if full refund
+	 * Store the refunds of the card and loyalty parts, each under its own payment id.
 	 *
 	 * @param array $payment
 	 *
-	 * @return boolean
+	 * @return boolean True when the part this callback is about has no money left
 	 */
 	private function addRefund(array $payment): bool
 	{
-		$ipayId = $payment['ipay_id'];
-		$paymentDetails = $this->client->getPayment($ipayId);
-		$refunds = $paymentDetails->getRefunds($ipayId);
-
+		$ipayIds = array_filter([$payment['ipay_id'], $payment['loy_id'] ?? '']);
+		$refunds = [];
 		$available = 0;
 
-		if (count($refunds))
-		{
-			$this->paymentModel->addRefunds($payment['order_id'], $refunds, $ipayId);
-			$available = $paymentDetails->getTotalAvailable();
-		}
-
-		if (($payment['loy_id'] ?? '') !== '') {
-			$paymentDetails = $this->client->getPayment($payment['loy_id']);
-			$refunds = $paymentDetails->getRefunds($ipayId);
-			if (count($refunds))
-			{
-				$this->paymentModel->addRefunds($payment['order_id'], $refunds, $ipayId);
-				$available += $paymentDetails->getTotalAvailable();
+		foreach ($ipayIds as $ipayId) {
+			$paymentDetails = $this->client->getPayment($ipayId);
+			$refunds = array_merge($refunds, $paymentDetails->getRefunds($ipayId));
+			if ($ipayId === $this->getIpayId()) {
+				$available = $paymentDetails->getTotalAvailable();
 			}
 		}
+		$this->paymentModel->addRefunds($payment['order_id'], $refunds, $ipayIds);
 
 		return abs($available) < 0.001;
-	}
-
-	/**
-	 * Update payment status
-	 *
-	 * @return void
-	 */
-	private function updatePaymentStatus(string $ipayId, string $paymentStatus, bool $isLoy)
-	{
-		if (
-			in_array(
-				$paymentStatus,
-				array(
-					StatusService::STATUS_DEPOSITED,
-					StatusService::STATUS_APPROVED,
-				)
-			) &&
-			$this->hasFailed()
-		) {
-			$paymentStatus = StatusService::STATUS_DECLINED;
-		}
-
-		if ($isLoy) {
-			$this->paymentModel->updateLoyStatus(
-				$ipayId,
-				$paymentStatus
-			);
-		} else {
-			$this->paymentModel->updatePaymentStatus(
-				$ipayId,
-				$paymentStatus
-			);
-		}
 	}
 
 	/**

@@ -18,6 +18,8 @@ class StatusService
 
     protected int $orderId;
 
+    private bool $locked = false;
+
     /** @var \ModelExtensionPaymentBtIpay */
     protected $paymentModel;
 
@@ -37,29 +39,71 @@ class StatusService
         $this->orderId = $orderId;
     }
 
-    /**
-     * Update order status based on payment status
-     *
-     * @param string $paymentStatus
-     * @param Message $message
-     *
-     * @return void
-     */
-    public function update(string $paymentStatus, Message $message): void
+    /** Returns and callbacks supply the payment state observed under the order lock. */
+    public function update(string $paymentStatus, Message $message, ?string $previousPaymentStatus = null): void
     {
-        $orderStatus = $this->getOrderStatus($paymentStatus);
-        if (is_scalar($orderStatus)) {
+        $this->withOrderLock(function () use ($paymentStatus, $message, $previousPaymentStatus) {
+            $orderStatus = $this->getOrderStatus($paymentStatus);
+            if (!is_scalar($orderStatus)) {
+                $this->writeMessage($message);
+                return;
+            }
+            if ($previousPaymentStatus !== null && $this->isRepeated($paymentStatus, (int) $orderStatus, $previousPaymentStatus)) {
+                return;
+            }
             $this->paymentModel->addOrderHistory(
                 $this->orderId,
                 (int) $orderStatus,
                 $this->translateMessage($message)
             );
-        } else {
-            $this->addMessage($message);
-        }
+        });
     }
 
     public function addMessage(Message $message): void
+    {
+        $this->withOrderLock(function () use ($message) {
+            $this->writeMessage($message);
+        });
+    }
+
+    /** Nested history writes share the lock held by the payment handler. */
+    public function withOrderLock(callable $change)
+    {
+        if ($this->locked) {
+            return $change();
+        }
+        if (!$this->paymentModel->lockOrder($this->orderId)) {
+            throw new \RuntimeException('Could not lock order ' . $this->orderId);
+        }
+
+        $this->locked = true;
+        try {
+            return $change();
+        } finally {
+            $this->locked = false;
+            $this->paymentModel->unlockOrder($this->orderId);
+        }
+    }
+
+    public static function isAccepted(string $status): bool
+    {
+        return in_array($status, [self::STATUS_APPROVED, self::STATUS_DEPOSITED], true);
+    }
+
+    private function isRepeated(string $paymentStatus, int $orderStatus, string $previousStatus): bool
+    {
+        if (!self::isAccepted($paymentStatus)) {
+            return false;
+        }
+        // A shared mapping must still record the first acceptance.
+        if ($orderStatus === (int) $this->getOrderStatus(self::STATUS_CREATED) && !self::isAccepted($previousStatus)) {
+            return false;
+        }
+        $order = $this->paymentModel->getOrder($this->orderId);
+        return isset($order['order_status_id']) && (int) $order['order_status_id'] === $orderStatus;
+    }
+
+    private function writeMessage(Message $message): void
     {
         $order = $this->paymentModel->getOrder($this->orderId);
         if (isset($order['order_status_id'])) {

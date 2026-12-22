@@ -388,6 +388,30 @@ class ModelExtensionPaymentBtIpay extends Model
     }
 
     /**
+     * Take the per-order lock that serializes status changes.
+     *
+     * @return bool False when the lock was not obtained in time
+     */
+    public function lockOrder(int $orderId): bool
+    {
+        $qry = $this->db->query("SELECT GET_LOCK('" . $this->db->escape($this->getOrderLockName($orderId)) . "', 10) AS `locked`");
+        return (int) $qry->row['locked'] === 1;
+    }
+
+    public function unlockOrder(int $orderId): void
+    {
+        $this->db->query("SELECT RELEASE_LOCK('" . $this->db->escape($this->getOrderLockName($orderId)) . "')");
+    }
+
+    /**
+     * MySQL locks are server-wide and limited to 64 characters, so hash the shop's database and prefix.
+     */
+    private function getOrderLockName(int $orderId): string
+    {
+        return 'bt_ipay_' . md5(DB_DATABASE . '|' . DB_PREFIX . '|' . $orderId);
+    }
+
+    /**
      * Add order history
      *
      * Tries the storefront api/order/history endpoint first so the status
