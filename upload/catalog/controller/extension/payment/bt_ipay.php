@@ -65,7 +65,7 @@ class ControllerExtensionPaymentBtIpay extends Controller
             $this->redirectToFailed($this->language->get('missing_return_order_number'));
         }
         try {
-            $this->getLib()->finishPayment(
+            $paidOrderId = $this->getLib()->finishPayment(
                 $this->getModel(),
                 $this->request->get['orderId'],
                 $this->config->get('config_admin_language')
@@ -77,7 +77,12 @@ class ControllerExtensionPaymentBtIpay extends Controller
         } catch (\Throwable $th) {
             $this->redirectToFailed($this->language->get('failed_to_process_return'));
         }
-        $this->response->redirect($this->url->link('checkout/success', '', true));
+        // OpenCart clears the current session's cart on checkout/success.
+        $activeOrderId = $this->session->data['order_id'] ?? null;
+        $route = $activeOrderId !== null && (int) $activeOrderId !== $paidOrderId
+            ? 'checkout/cart'
+            : 'checkout/success';
+        $this->response->redirect($this->url->link($route, '', true));
     }
 
     public function renderCof(&$route, &$data, &$output)
